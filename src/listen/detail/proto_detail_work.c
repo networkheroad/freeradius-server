@@ -608,7 +608,13 @@ static ssize_t mod_write(fr_listen_t *li, void *packet_ctx, UNUSED fr_time_t req
 		DEBUG("%s - packet %d failed during processing.  Will retransmit in %.6fs",
 		      thread->name, track->id, fr_time_delta_unwrap(track->retry.rt) / (double)NSEC);
 
-		if (fr_timer_at(thread, thread->el->tl, &track->ev,
+		/*
+		 *	Parent the timer to the track, not the thread: the track is freed when
+		 *	its packet is done (or with the thread), and the timer must go with it.
+		 *	Parented by the thread, it outlived the track and kept a pointer into
+		 *	the freed track (track->ev), which its destructor then read.
+		 */
+		if (fr_timer_at(track, thread->el->tl, &track->ev,
 				 track->retry.next, false, work_retransmit, track) < 0) {
 			ERROR("%s - Failed inserting retransmission timeout", thread->name);
 		fail:
