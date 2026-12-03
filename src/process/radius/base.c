@@ -472,12 +472,30 @@ RESUME(auth_type)
 	return state->send(p_result, mctx, request);
 }
 
-RESUME_FLAG(access_accept,UNUSED,)
+RESUME(access_accept)
 {
+	rlm_rcode_t			rcode = RESULT_RCODE;
 	fr_pair_t			*vp;
+	fr_process_state_t const	*state;
 	process_radius_t const		*inst = talloc_get_type_abort_const(mctx->mi->data, process_radius_t);
 
 	PROCESS_TRACE;
+
+	fr_assert(rcode < RLM_MODULE_NUMCODES);
+	UPDATE_STATE(reply);
+
+	/*
+	 *	"send Access-Accept" failed or rejected: the reply becomes an Access-Reject.
+	 *	CALL_SEND_TYPE runs "send Access-Reject" once, with its own resume, which
+	 *	discards the state and copies the reply pairs.  It also deletes
+	 *	reply.Packet-Type, so the Access-Accept set before this section ran can't
+	 *	bring the old reply code back.
+	 */
+	if (state->packet_type[rcode] == FR_RADIUS_CODE_ACCESS_REJECT) {
+		RWDEBUG("The 'send Access-Accept' section returned %s - changing reply to Access-Reject",
+			fr_table_str_by_value(rcode_table, rcode, "<INVALID>"));
+		return CALL_SEND_TYPE(FR_RADIUS_CODE_ACCESS_REJECT);
+	}
 
 	/*
 	 *	Check that there is a name which can be used to
@@ -496,10 +514,14 @@ RESUME_FLAG(access_accept,UNUSED,)
 
 	fr_state_discard(inst->auth.state_tree, request);
 	radius_request_pairs_to_reply(request, mctx->rctx);
-	return UNLANG_ACTION_CALCULATE_RESULT;
+
+	/*
+	 *	The generic resume maps the remaining codes, e.g. timeout to Do-Not-Respond.
+	 */
+	return CALL_RESUME(send_generic);
 }
 
-RESUME_FLAG(access_reject,UNUSED,)
+RESUME(access_reject)
 {
 	process_radius_t const		*inst = talloc_get_type_abort_const(mctx->mi->data, process_radius_t);
 
@@ -507,14 +529,42 @@ RESUME_FLAG(access_reject,UNUSED,)
 
 	fr_state_discard(inst->auth.state_tree, request);
 	radius_request_pairs_to_reply(request, mctx->rctx);
-	return UNLANG_ACTION_CALCULATE_RESULT;
+
+	/*
+	 *	Every code but timeout maps to Access-Reject, which this already is; the
+	 *	generic resume turns a timeout into Do-Not-Respond.
+	 */
+	return CALL_RESUME(send_generic);
 }
 
 RESUME(access_challenge)
 {
+	rlm_rcode_t			rcode = RESULT_RCODE;
+	fr_process_state_t const	*state;
 	process_radius_t const		*inst = talloc_get_type_abort_const(mctx->mi->data, process_radius_t);
 
 	PROCESS_TRACE;
+
+	fr_assert(rcode < RLM_MODULE_NUMCODES);
+	UPDATE_STATE(reply);
+
+	/*
+	 *	As for Access-Accept: a failed or rejecting "send Access-Challenge" sends an
+	 *	Access-Reject instead, and a timeout no reply.  Either way the challenge state
+	 *	is not cached.
+	 */
+	switch (state->packet_type[rcode]) {
+	case FR_RADIUS_CODE_ACCESS_REJECT:
+		RWDEBUG("The 'send Access-Challenge' section returned %s - changing reply to Access-Reject",
+			fr_table_str_by_value(rcode_table, rcode, "<INVALID>"));
+		return CALL_SEND_TYPE(FR_RADIUS_CODE_ACCESS_REJECT);
+
+	case FR_RADIUS_CODE_DO_NOT_RESPOND:
+		return CALL_RESUME(send_generic);
+
+	default:
+		break;
+	}
 
 	/*
 	 *	Cache the state context, unless this is a subrequest.
